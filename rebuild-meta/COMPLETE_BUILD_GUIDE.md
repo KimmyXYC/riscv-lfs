@@ -69,6 +69,209 @@
 - `clfs-riscv64/tools/` 预留给更原始的 CLFS 临时系统路线
 - `clfs-riscv64/sources/` 放源码和已解压源码树
 
+### 3.3 初建与重建共用的前置操作
+
+这一节不是某一次“重建特例”，而是第一次从零开始构建和后续重建都应该先完成的共通准备。把这部分做扎实，后面的 `toolchain -> glibc -> userspace -> systemd -> kernel -> image` 主线才不容易在中途被宿主污染、目录混用或错误判断拖垮。
+
+#### 3.3.1 先锁定“不变量”
+
+在真正运行脚本之前，先把这些关键信息定死，不要在中途随意变动：
+
+- 目标三元组：`riscv64-unknown-linux-gnu`
+- ISA / ABI：`rv64gc` + `lp64d`
+- C 库：`glibc`
+- init：`systemd`
+- 内核版本、GCC 版本、Binutils 版本、glibc 版本
+- 最终交付物形式：`Image`、`riscv-lfs.img`、`rootfs.tar.zst`
+- 验证方式：`qemu-system-riscv64` + 串口输出 + `systemd` 成为 `PID 1`
+
+为什么要先锁定这些“不变量”：
+
+- 交叉工具链、动态链接器、ABI、库路径是一条链，任何一环中途切换，前面产物都可能一起失效
+- 初建时如果边做边改目标，最后很难判断是“脚本错了”还是“目标已经变了”
+- 重建时如果不先和最初的目标对齐，就会把“修现状”误当成“复现实验”
+
+#### 3.3.2 把宿主机运行条件看成构建输入的一部分
+
+这套系统虽然目标是 `riscv64`，但绝大多数构建动作实际发生在宿主机上，所以宿主机状态本身就是构建输入。初建和重建都建议先确认：
+
+- 有足够磁盘空间
+- 有足够内存和 swap
+- 有 `sudo` / 挂载 loop 镜像的权限
+- 网络可用，至少能从缓存缺失时补齐源码
+- 宿主机时间正常，否则日志时间线和增量构建判断会混乱
+
+如果你在 WSL 里操作，额外建议：
+
+- 工作区尽量放在 Linux 文件系统里，例如 `/home/kimmy/mylinux`
+- 不要把主工作区直接放在 `/mnt/c/...` 这类 NTFS 挂载路径上
+- 软链接、权限位、时间戳和大小写行为最好都在 ext4 语义下完成
+
+最小检查可以先跑：
+
+```bash
+df -h
+free -h
+uname -a
+command -v qemu-system-riscv64
+command -v qemu-riscv64-static
+command -v meson
+command -v ninja
+```
+
+#### 3.3.3 明确“什么属于最终系统，什么只是构建现场”
+
+这是初建时最容易忽略、重建时最容易付出代价的一点。必须从一开始就把下面几类目录分开看：
+
+- 最终系统的一部分：`${CLFS}/bin`、`${CLFS}/sbin`、`${CLFS}/lib*`、`${CLFS}/usr`、`${CLFS}/etc`、`${CLFS}/var`
+- 构建中间产物：`${ROOT}/build-*`
+- 目标源码树：`${CLFS}/sources`
+- 宿主交叉工具链：`${CLFS}/cross-tools`
+- 过渡性 CLFS 路线目录：`${CLFS}/tools`
+
+这条边界决定了很多后续行为：
+
+- 打 `initramfs` 或导出 `rootfs.tar.zst` 时，不能把 `sources/`、`cross-tools/`、`tools/` 无脑打进去
+- 判断“系统是否已安装完整”时，要看标准目录，不要被 `build-*` 里的临时产物误导
+- 修运行时问题时，优先检查最终 rootfs 里的文件，而不是先相信构建目录里的文件
+
+一句话概括：`编出来了` 和 `装进最终系统了` 不是一回事。
+
+#### 3.3.4 开工前先建立统一环境变量和日志出口
+
+不管是第一次构建还是后面重建，建议先统一这几个变量：
+
+```bash
+export ROOT=/home/kimmy/mylinux
+export CLFS=${ROOT}/clfs-riscv64
+export TARGET=riscv64-unknown-linux-gnu
+export PATH="${CLFS}/cross-tools/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+```
+
+同时建议预先创建这些目录：
+
+```bash
+mkdir -p "${ROOT}/logs"
+mkdir -p "${ROOT}/backups"
+mkdir -p "${ROOT}/source-cache"
+```
+
+原因很直接：
+
+- 统一变量可以减少手工命令和脚本之间的路径偏差
+- `logs/` 让失败日志可以长期保留，便于对比初建与重建差异
+- `backups/` 让关键配置文件或补丁前版本有地方落盘
+- `source-cache/` 可以把“下载成功过一次”变成可复用资产
+
+如果你手工执行关键步骤，建议至少这样留痕：
+
+```bash
+some-command 2>&1 | tee "${ROOT}/logs/some-command.log"
+```
+
+#### 3.3.5 初建和重建都要先做一次“输入资产盘点”
+
+这里的输入资产包括：
+
+- 宿主依赖是否齐全
+- 工作区目录是否存在
+- `qemu-riscv64-static` 是否已复制/可复制
+- `binfmt` 是否能启用
+- 源码缓存是否已经存在
+- 关键 tarball 是否齐全
+- 当前是否有旧的构建目录、旧镜像、旧 rootfs 包残留
+
+建议先按顺序做：
+
+1. 跑宿主依赖检查脚本
+2. 跑工作区初始化脚本
+3. 跑源码缓存同步脚本
+4. 再进入 `toolchain/glibc` 主线
+
+也就是说，哪怕你是“从零开始”的第一次构建，也不要跳过这三个阶段：
+
+- `install-host-deps.sh`
+- `prepare-workspace.sh`
+- `prepare-sources.sh`
+
+它们不是“重建专用脚本”，而是把整个工程从手工状态拉回可重复状态的公共入口。
+
+#### 3.3.6 先区分宿主依赖、目标依赖、运行时依赖
+
+很多最费时间的误判，都来自把这三类依赖混在一起：
+
+- 宿主依赖：为了让编译系统能运行，例如 `meson`、`ninja`、`pkg-config`、`qemu-riscv64-static`
+- 目标依赖：编译到 RISC-V rootfs 里的库和程序，例如 `glibc`、`util-linux`、`shadow`
+- 运行时依赖：系统真正启动时要能被 loader 找到的东西，例如动态链接器、`libc.so.6`、`libsystemd-core-256.so`
+
+初建时要建立这种分类意识，重建时才能快速判断：
+
+- 当前报错是宿主没装工具
+- 还是 target sysroot 少了库
+- 还是 rootfs 里安装位置/软链接不对
+
+这会直接决定你应该：
+
+- 安装宿主包
+- 重跑某个目标包构建
+- 还是修最终 rootfs 的文件布局
+
+#### 3.3.7 不要把“补丁”和“手改”留在空气里
+
+初建时最容易做的坏习惯，是直接进源码树手改一行然后继续；重建时最痛苦的事情，就是忘了当初改过什么。
+
+共同建议：
+
+- 能脚本化就脚本化
+- 能形成 patch 就形成 patch
+- 至少把手工修改记录到 `rebuild-meta/` 里
+- 对于影响最终行为的修改，记录“为什么改”和“改完验证了什么”
+
+尤其是下面这些改动，必须可追溯：
+
+- `systemd` 源码 patch
+- 内核配置改动
+- rootfs 里的关键符号链接修正
+- `/sbin/init`、`machine-id`、`fstab`、`os-release` 这类启动链路关键文件
+
+#### 3.3.8 在进入主线前先定义“通过标准”
+
+初建和重建的共同问题是：很多时候大家会一路做下去，但没有阶段性验收点，直到最后启动失败才回头。更稳的做法是提前定义每一段的通过标准：
+
+- 宿主阶段通过：依赖检查脚本通过，QEMU 和基础构建工具都存在
+- 工作区阶段通过：`${CLFS}` 目录结构完整，`qemu-riscv64-static` 就位，`binfmt` 可用
+- 源码阶段通过：关键 tarball 已落到 `${CLFS}/sources`
+- toolchain 阶段通过：`${TARGET}-gcc`、`${TARGET}-ld`、headers、glibc 都在预期位置
+- userspace 阶段通过：核心命令、共享库、`shadow` 链路完整
+- boot 阶段通过：`systemd` 成为 `PID 1`，串口 getty 正常，能登录
+
+只有先定义这些检查点，后面出现错误时才能知道“失败在第几层”，而不是把所有问题都归到最后的 QEMU 启动上。
+
+#### 3.3.9 一个推荐的“真正开工前”最小清单
+
+第一次构建和后续重建，都建议在进入第 5 节前至少完成下面这个清单：
+
+```bash
+export ROOT=/home/kimmy/mylinux
+export CLFS=${ROOT}/clfs-riscv64
+export TARGET=riscv64-unknown-linux-gnu
+export PATH="${CLFS}/cross-tools/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+
+"${ROOT}/rebuild-meta/install-host-deps.sh" --check
+"${ROOT}/rebuild-meta/prepare-workspace.sh" --enable-binfmt
+"${ROOT}/rebuild-meta/prepare-sources.sh"
+
+test -d "${CLFS}"
+test -d "${CLFS}/sources"
+test -x "${CLFS}/usr/bin/qemu-riscv64-static"
+test -f "${CLFS}/sources/binutils-2.42.tar.xz"
+test -f "${CLFS}/sources/gcc-13.2.0.tar.xz"
+test -f "${CLFS}/sources/glibc-2.40.tar.xz"
+test -f "${CLFS}/sources/linux-6.6.21.tar.xz"
+```
+
+如果这一组检查还没通过，就先不要着急进入 `toolchain / glibc` 主线。因为那时你遇到的大多数问题，往往并不是“编译本身太难”，而是更早的输入条件还没收紧。
+
 ## 4. 自动化边界
 
 ### 4.1 已脚本化的部分
